@@ -1415,8 +1415,11 @@ class Referee
     uint16_t text_len = 0;
     if (text != nullptr)
     {
-      text_len = static_cast<uint16_t>(strnlen(text, sizeof(fig.data)));
-      memcpy(fig.data, text, text_len);
+      while (text_len < sizeof(fig.data) && text[text_len] != '\0')
+      {
+        fig.data[text_len] = static_cast<uint8_t>(text[text_len]);
+        ++text_len;
+      }
     }
     fig.grapic_data_struct.details_b = text_len;
     fig.grapic_data_struct.width = width;
