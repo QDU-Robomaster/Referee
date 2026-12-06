@@ -1942,6 +1942,7 @@ class Referee
       ref->FindHeader();
       ref->last_parse_ = ref->ParseData();
       ref->Publish();
+      ref->CheckVideoLinkTimeout();
       LibXR::Thread::Sleep(10);
     }
   }
@@ -1955,28 +1956,38 @@ class Referee
   {
     while (1)
     {
-      if (this->uart_->Read({&this->byte_, 1}, this->op_) == LibXR::ErrorCode::OK)
+      constexpr uint32_t VT13_POLL_MS = 100U;
+      constexpr uint32_t REF_OFFLINE_MS = 5000U;
+      const uint32_t read_timeout_ms = this->vt13_active_ ? VT13_POLL_MS : REF_OFFLINE_MS;
+      LibXR::ReadOperation read_op(this->sem_, read_timeout_ms);
+      if (this->uart_->Read({&this->byte_, 1}, read_op) == LibXR::ErrorCode::OK)
       {
-        if (this->byte_ != 0xA5)
+        if (this->byte_ == 0xA5)
         {
-          continue;
-        }
-        this->pack_.header_.sof = this->byte_;
-        this->uart_->Read(
-            {reinterpret_cast<uint8_t*>(&this->pack_.header_) + 1, sizeof(Header) - 1},
-            this->op_);
-
-        if (LibXR::CRC8::Verify(reinterpret_cast<uint8_t*>(&this->pack_.header_),
-                                sizeof(Header)))
-        {
-          this->data_.status = Status::RUNNING;
-          break;
+          this->pack_.header_.sof = this->byte_;
+          LibXR::ReadOperation hdr_op = this->CurrentReadOp();
+          if ((this->uart_->Read({reinterpret_cast<uint8_t*>(&this->pack_.header_) + 1,
+                                  sizeof(Header) - 1},
+                                 hdr_op) == LibXR::ErrorCode::OK) &&
+              LibXR::CRC8::Verify(reinterpret_cast<uint8_t*>(&this->pack_.header_),
+                                  sizeof(Header)))
+          {
+            this->data_.status = Status::RUNNING;
+            this->uart_idle_ms_ = 0U;
+            break;
+          }
         }
       }
       else
       {
-        this->data_.status = Status::OFFLINE;
+        this->uart_idle_ms_ =
+            std::min(REF_OFFLINE_MS, this->uart_idle_ms_ + read_timeout_ms);
+        if (this->uart_idle_ms_ >= REF_OFFLINE_MS)
+        {
+          this->data_.status = Status::OFFLINE;
+        }
       }
+      this->CheckVideoLinkTimeout();
     }
   }
 
@@ -2001,7 +2012,8 @@ class Referee
       return false;
     }
 
-    if (this->uart_->Read({this->pack_.buf_, BYTES_AFTER_HEADER}, this->op_) !=
+    LibXR::ReadOperation data_op = this->CurrentReadOp();
+    if (this->uart_->Read({this->pack_.buf_, BYTES_AFTER_HEADER}, data_op) !=
         LibXR::ErrorCode::OK)
     {
       return false;
@@ -2479,7 +2491,42 @@ class Referee
     cmd_data.chassis_online = true;
     cmd_data.gimbal_online = true;
     cmd_data.ctrl_source = CMD::ControlSource::CTRL_SOURCE_RC;
-    cmd_->FeedRC(cmd_data);
+    this->vt13_active_ = true;
+    this->last_vt13_rx_us_ = LibXR::Timebase::GetMicroseconds();
+    cmd_->FeedRC(CMD::RCInputSource::RC_INPUT_VT13, cmd_data);
+  }
+
+  LibXR::ReadOperation CurrentReadOp()
+  {
+    return LibXR::ReadOperation(this->sem_, this->vt13_active_ ? 100U : 5000U);
+  }
+
+  void ClearVideoLinkRemoteOffline()
+  {
+    if (!this->vt13_active_ || (this->cmd_ == nullptr))
+    {
+      return;
+    }
+    this->vt13_active_ = false;
+    CMD::Data offline_cmd{};
+    offline_cmd.chassis_online = false;
+    offline_cmd.gimbal_online = false;
+    offline_cmd.ctrl_source = CMD::ControlSource::CTRL_SOURCE_RC;
+    this->cmd_->FeedRC(CMD::RCInputSource::RC_INPUT_VT13, offline_cmd);
+  }
+
+  void CheckVideoLinkTimeout()
+  {
+    if (!this->vt13_active_)
+    {
+      return;
+    }
+    constexpr uint32_t VT13_OFFLINE_TIMEOUT_MS = 500U;
+    if ((LibXR::Timebase::GetMicroseconds() - this->last_vt13_rx_us_).ToMillisecond() >=
+        VT13_OFFLINE_TIMEOUT_MS)
+    {
+      this->ClearVideoLinkRemoteOffline();
+    }
   }
 
   /**
@@ -2514,7 +2561,8 @@ class Referee
     this->robot_game_referee_pack_.robot_pos = this->data_.robot_pos;
     this->robot_game_referee_pack_.launcher_17_heat =
         this->data_.power_heat.launcher_id1_17_heat;
-    this->robot_game_referee_pack_.launcher_42_heat = this->data_.power_heat.launcher_42_heat;
+    this->robot_game_referee_pack_.launcher_42_heat =
+        this->data_.power_heat.launcher_42_heat;
     this->robot_game_referee_pack_.launcher_data = this->data_.launcher_data;
     this->robot_game_referee_pack_.shot_seq = this->shot_seq_;
     this->robot_game_referee_pack_.robot_buff = this->data_.robot_buff;
@@ -2566,6 +2614,9 @@ class Referee
   RadarPack radar_pack_;
 
   bool last_parse_; /* 上一次解包是否成功 */
+  bool vt13_active_ = false;
+  uint32_t uart_idle_ms_ = 0U;
+  LibXR::MicrosecondTimestamp last_vt13_rx_us_{};
 
   /* 线程相关 */
   uint64_t last_wake_up_; /* ms */
