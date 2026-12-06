@@ -26,6 +26,7 @@ depends:
 #include "semaphore.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
+#include "timer.hpp"
 #include "uart.hpp"
 
 /**
@@ -1171,6 +1172,10 @@ class Referee
   {
     uart_->SetConfig({param.baudrate, LibXR::UART::Parity::NO_PARITY, 8, 1});
 
+    this->vt13_timer_ = LibXR::Timer::CreateTask(VideoLinkTimeoutCheck, this, 100U);
+    LibXR::Timer::Start(this->vt13_timer_);
+    LibXR::Timer::Add(this->vt13_timer_);
+
     this->thread_.Create(this, ThreadFunc, "Referee", param.task_stack_depth_uart,
                          param.thread_priority_uart);
   }
@@ -1182,7 +1187,11 @@ class Referee
    * @param cmd CMD 实例。
    *            CMD instance.
    */
-  void BindCMD(CMD& cmd) { cmd_ = &cmd; }
+  void BindCMD(CMD& cmd)
+  {
+    LibXR::Mutex::LockGuard lock(this->vt13_mutex_);
+    cmd_ = &cmd;
+  }
 
   /**
    * @brief 发送一帧裁判系统数据，写入由发送锁串行化。
@@ -2439,11 +2448,6 @@ class Referee
    */
   void FeedVideoLinkRemoteToCMD(const KeyboardMouse& rc)
   {
-    if (cmd_ == nullptr)
-    {
-      return;
-    }
-
     constexpr float MOUSE_SCALER = 1000.0f / 32768.0f;
     CMD::Data cmd_data{};
 
@@ -2479,7 +2483,37 @@ class Referee
     cmd_data.chassis_online = true;
     cmd_data.gimbal_online = true;
     cmd_data.ctrl_source = CMD::ControlSource::CTRL_SOURCE_RC;
-    cmd_->FeedRC(cmd_data);
+
+    LibXR::Mutex::LockGuard lock(this->vt13_mutex_);
+    if (this->cmd_ == nullptr)
+    {
+      return;
+    }
+    this->vt13_active_ = true;
+    this->last_vt13_rx_us_ = LibXR::Timebase::GetMicroseconds();
+    this->cmd_->FeedRC(CMD::RCInputSource::RC_INPUT_VT13, cmd_data);
+  }
+
+  static void VideoLinkTimeoutCheck(Referee* self)
+  {
+    constexpr uint32_t VT13_OFFLINE_TIMEOUT_MS = 500U;
+    LibXR::Mutex::LockGuard lock(self->vt13_mutex_);
+    if (!self->vt13_active_ || (self->cmd_ == nullptr))
+    {
+      return;
+    }
+    if ((LibXR::Timebase::GetMicroseconds() - self->last_vt13_rx_us_).ToMillisecond() <
+        VT13_OFFLINE_TIMEOUT_MS)
+    {
+      return;
+    }
+
+    self->vt13_active_ = false;
+    CMD::Data offline_cmd{};
+    offline_cmd.chassis_online = false;
+    offline_cmd.gimbal_online = false;
+    offline_cmd.ctrl_source = CMD::ControlSource::CTRL_SOURCE_RC;
+    self->cmd_->FeedRC(CMD::RCInputSource::RC_INPUT_VT13, offline_cmd);
   }
 
   /**
@@ -2514,7 +2548,8 @@ class Referee
     this->robot_game_referee_pack_.robot_pos = this->data_.robot_pos;
     this->robot_game_referee_pack_.launcher_17_heat =
         this->data_.power_heat.launcher_id1_17_heat;
-    this->robot_game_referee_pack_.launcher_42_heat = this->data_.power_heat.launcher_42_heat;
+    this->robot_game_referee_pack_.launcher_42_heat =
+        this->data_.power_heat.launcher_42_heat;
     this->robot_game_referee_pack_.launcher_data = this->data_.launcher_data;
     this->robot_game_referee_pack_.shot_seq = this->shot_seq_;
     this->robot_game_referee_pack_.robot_buff = this->data_.robot_buff;
@@ -2566,6 +2601,10 @@ class Referee
   RadarPack radar_pack_;
 
   bool last_parse_; /* 上一次解包是否成功 */
+  bool vt13_active_ = false;
+  LibXR::Mutex vt13_mutex_;
+  LibXR::Timer::TimerHandle vt13_timer_ = nullptr;
+  LibXR::MicrosecondTimestamp last_vt13_rx_us_{};
 
   /* 线程相关 */
   uint64_t last_wake_up_; /* ms */
