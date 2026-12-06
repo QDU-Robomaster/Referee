@@ -26,6 +26,7 @@ depends:
 #include "semaphore.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
+#include "timer.hpp"
 #include "uart.hpp"
 
 /**
@@ -1171,6 +1172,10 @@ class Referee
   {
     uart_->SetConfig({param.baudrate, LibXR::UART::Parity::NO_PARITY, 8, 1});
 
+    this->vt13_timer_ = LibXR::Timer::CreateTask(VideoLinkTimeoutCheck, this, 100U);
+    LibXR::Timer::Start(this->vt13_timer_);
+    LibXR::Timer::Add(this->vt13_timer_);
+
     this->thread_.Create(this, ThreadFunc, "Referee", param.task_stack_depth_uart,
                          param.thread_priority_uart);
   }
@@ -1182,7 +1187,11 @@ class Referee
    * @param cmd CMD 实例。
    *            CMD instance.
    */
-  void BindCMD(CMD& cmd) { cmd_ = &cmd; }
+  void BindCMD(CMD& cmd)
+  {
+    LibXR::Mutex::LockGuard lock(this->vt13_mutex_);
+    cmd_ = &cmd;
+  }
 
   /**
    * @brief 发送一帧裁判系统数据，写入由发送锁串行化。
@@ -1942,7 +1951,6 @@ class Referee
       ref->FindHeader();
       ref->last_parse_ = ref->ParseData();
       ref->Publish();
-      ref->CheckVideoLinkTimeout();
       LibXR::Thread::Sleep(10);
     }
   }
@@ -1956,38 +1964,28 @@ class Referee
   {
     while (1)
     {
-      constexpr uint32_t VT13_POLL_MS = 100U;
-      constexpr uint32_t REF_OFFLINE_MS = 5000U;
-      const uint32_t read_timeout_ms = this->vt13_active_ ? VT13_POLL_MS : REF_OFFLINE_MS;
-      LibXR::ReadOperation read_op(this->sem_, read_timeout_ms);
-      if (this->uart_->Read({&this->byte_, 1}, read_op) == LibXR::ErrorCode::OK)
+      if (this->uart_->Read({&this->byte_, 1}, this->op_) == LibXR::ErrorCode::OK)
       {
-        if (this->byte_ == 0xA5)
+        if (this->byte_ != 0xA5)
         {
-          this->pack_.header_.sof = this->byte_;
-          LibXR::ReadOperation hdr_op = this->CurrentReadOp();
-          if ((this->uart_->Read({reinterpret_cast<uint8_t*>(&this->pack_.header_) + 1,
-                                  sizeof(Header) - 1},
-                                 hdr_op) == LibXR::ErrorCode::OK) &&
-              LibXR::CRC8::Verify(reinterpret_cast<uint8_t*>(&this->pack_.header_),
-                                  sizeof(Header)))
-          {
-            this->data_.status = Status::RUNNING;
-            this->uart_idle_ms_ = 0U;
-            break;
-          }
+          continue;
+        }
+        this->pack_.header_.sof = this->byte_;
+        this->uart_->Read(
+            {reinterpret_cast<uint8_t*>(&this->pack_.header_) + 1, sizeof(Header) - 1},
+            this->op_);
+
+        if (LibXR::CRC8::Verify(reinterpret_cast<uint8_t*>(&this->pack_.header_),
+                                sizeof(Header)))
+        {
+          this->data_.status = Status::RUNNING;
+          break;
         }
       }
       else
       {
-        this->uart_idle_ms_ =
-            std::min(REF_OFFLINE_MS, this->uart_idle_ms_ + read_timeout_ms);
-        if (this->uart_idle_ms_ >= REF_OFFLINE_MS)
-        {
-          this->data_.status = Status::OFFLINE;
-        }
+        this->data_.status = Status::OFFLINE;
       }
-      this->CheckVideoLinkTimeout();
     }
   }
 
@@ -2012,8 +2010,7 @@ class Referee
       return false;
     }
 
-    LibXR::ReadOperation data_op = this->CurrentReadOp();
-    if (this->uart_->Read({this->pack_.buf_, BYTES_AFTER_HEADER}, data_op) !=
+    if (this->uart_->Read({this->pack_.buf_, BYTES_AFTER_HEADER}, this->op_) !=
         LibXR::ErrorCode::OK)
     {
       return false;
@@ -2451,11 +2448,6 @@ class Referee
    */
   void FeedVideoLinkRemoteToCMD(const KeyboardMouse& rc)
   {
-    if (cmd_ == nullptr)
-    {
-      return;
-    }
-
     constexpr float MOUSE_SCALER = 1000.0f / 32768.0f;
     CMD::Data cmd_data{};
 
@@ -2491,42 +2483,37 @@ class Referee
     cmd_data.chassis_online = true;
     cmd_data.gimbal_online = true;
     cmd_data.ctrl_source = CMD::ControlSource::CTRL_SOURCE_RC;
-    this->vt13_active_ = true;
-    this->last_vt13_rx_us_ = LibXR::Timebase::GetMicroseconds();
-    cmd_->FeedRC(CMD::RCInputSource::RC_INPUT_VT13, cmd_data);
-  }
 
-  LibXR::ReadOperation CurrentReadOp()
-  {
-    return LibXR::ReadOperation(this->sem_, this->vt13_active_ ? 100U : 5000U);
-  }
-
-  void ClearVideoLinkRemoteOffline()
-  {
-    if (!this->vt13_active_ || (this->cmd_ == nullptr))
+    LibXR::Mutex::LockGuard lock(this->vt13_mutex_);
+    if (this->cmd_ == nullptr)
     {
       return;
     }
-    this->vt13_active_ = false;
+    this->vt13_active_ = true;
+    this->last_vt13_rx_us_ = LibXR::Timebase::GetMicroseconds();
+    this->cmd_->FeedRC(CMD::RCInputSource::RC_INPUT_VT13, cmd_data);
+  }
+
+  static void VideoLinkTimeoutCheck(Referee* self)
+  {
+    constexpr uint32_t VT13_OFFLINE_TIMEOUT_MS = 500U;
+    LibXR::Mutex::LockGuard lock(self->vt13_mutex_);
+    if (!self->vt13_active_ || (self->cmd_ == nullptr))
+    {
+      return;
+    }
+    if ((LibXR::Timebase::GetMicroseconds() - self->last_vt13_rx_us_).ToMillisecond() <
+        VT13_OFFLINE_TIMEOUT_MS)
+    {
+      return;
+    }
+
+    self->vt13_active_ = false;
     CMD::Data offline_cmd{};
     offline_cmd.chassis_online = false;
     offline_cmd.gimbal_online = false;
     offline_cmd.ctrl_source = CMD::ControlSource::CTRL_SOURCE_RC;
-    this->cmd_->FeedRC(CMD::RCInputSource::RC_INPUT_VT13, offline_cmd);
-  }
-
-  void CheckVideoLinkTimeout()
-  {
-    if (!this->vt13_active_)
-    {
-      return;
-    }
-    constexpr uint32_t VT13_OFFLINE_TIMEOUT_MS = 500U;
-    if ((LibXR::Timebase::GetMicroseconds() - this->last_vt13_rx_us_).ToMillisecond() >=
-        VT13_OFFLINE_TIMEOUT_MS)
-    {
-      this->ClearVideoLinkRemoteOffline();
-    }
+    self->cmd_->FeedRC(CMD::RCInputSource::RC_INPUT_VT13, offline_cmd);
   }
 
   /**
@@ -2615,7 +2602,8 @@ class Referee
 
   bool last_parse_; /* 上一次解包是否成功 */
   bool vt13_active_ = false;
-  uint32_t uart_idle_ms_ = 0U;
+  LibXR::Mutex vt13_mutex_;
+  LibXR::Timer::TimerHandle vt13_timer_ = nullptr;
   LibXR::MicrosecondTimestamp last_vt13_rx_us_{};
 
   /* 线程相关 */
