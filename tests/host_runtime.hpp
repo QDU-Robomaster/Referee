@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <atomic>
@@ -55,6 +56,18 @@ struct Timebase
 {
   static inline std::atomic<uint32_t> now{1};
   static uint64_t GetMilliseconds() { return now.load(); }
+};
+struct Timer
+{
+  static inline std::function<void()> tick;
+  template <class T>
+  static std::function<void()> CreateTask(void (*callback)(T), T arg, uint32_t cycle)
+  {
+    assert(cycle == 50);
+    return [callback, arg]() { callback(arg); };
+  }
+  static void Start(const std::function<void()>&) {}
+  static void Add(const std::function<void()>& callback) { tick = callback; }
 };
 struct Thread
 {

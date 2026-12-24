@@ -22,7 +22,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="referee-2027-") as directory:
         build = Path(directory)
         source = (module / "Referee.hpp").read_text(encoding="utf-8")
-        source = re.sub(r'^#include "(?!RefereeTypes.hpp")[^"\n]+"\n', "", source,
+        source = re.sub(r'^#include "(?!(?:RefereeTypes|RefereeWire)\.hpp")[^"\n]+"\n', "", source,
                         flags=re.MULTILINE)
         source = source.replace(" private:", " public:")
         (build / "referee_host.hpp").write_text(
@@ -39,7 +39,7 @@ def main():
         flags = ["-std=c++20", "-Wall", "-Wextra", "-Werror"]
         if "mingw" in target:
             flags += ["-mno-ms-bitfields"]
-        for name in ("types_test", "protocol_test", "review_test"):
+        for name in ("types_test", "protocol_test", "review_test", "wire_test"):
             exe = build / (name + ".exe")
             subprocess.run([args.cxx, *flags, "-I", str(module), "-I", str(tests),
                             "-I", str(build), str(tests / (name + ".cpp")),

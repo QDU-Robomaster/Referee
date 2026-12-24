@@ -15,6 +15,7 @@ depends: []
 #include <cstring>
 
 #include "RefereeTypes.hpp"
+#include "RefereeWire.hpp"
 #include "crc.hpp"
 #include "libxr_def.hpp"
 #include "libxr_time.hpp"
@@ -24,6 +25,7 @@ depends: []
 #include "semaphore.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
+#include "timer.hpp"
 #include "uart.hpp"
 
 /**
@@ -1093,6 +1095,9 @@ class Referee
    *             UART connected to the referee system or the video link.
    * @param param 构造参数。
    *              Construction parameters.
+   * @param sentry_topic Optional 310-byte decision output, enabled with autoaim_topic.
+   * @param autoaim_topic Optional 117-byte auto-aim output, distinct from the internal
+   *                      referee_robot_game_tp_name used by robot modules.
    */
   Referee(LibXR::UART& uart,
           const Param& param = {.task_stack_depth_uart = 2048,
@@ -1101,7 +1106,8 @@ class Referee
                                 .referee_launcher_tp_name = "launcher_ref",
                                 .referee_robot_game_tp_name = "robot_game_ref",
                                 .referee_radar_tp_name = "radar_ref",
-                                .thread_priority_uart = LibXR::Thread::Priority::MEDIUM})
+                                .thread_priority_uart = LibXR::Thread::Priority::MEDIUM},
+          const char* sentry_topic = nullptr, const char* autoaim_topic = nullptr)
       : uart_(std::addressof(uart)),
         sem_(0),
         op_(sem_, 5000),
@@ -1119,6 +1125,15 @@ class Referee
     data_.sentry_dec_data.current_state = static_cast<uint32_t>(State::GUERRILLA);
     uart_->SetConfig({param.baudrate, LibXR::UART::Parity::NO_PARITY, 8, 1});
 
+    if (sentry_topic != nullptr && autoaim_topic != nullptr)
+    {
+      host_ = std::make_unique<HostOutput>(sentry_topic, autoaim_topic);
+      // The UART scanner can block during a disconnect. Keep expiring positions and
+      // reporting offline status independently of incoming referee traffic.
+      auto timer = LibXR::Timer::CreateTask(PublishDecision, this, 50U);
+      LibXR::Timer::Start(timer);
+      LibXR::Timer::Add(timer);
+    }
     this->thread_.Create(this, ThreadFunc, "Referee", param.task_stack_depth_uart,
                          param.thread_priority_uart);
   }
@@ -2546,8 +2561,19 @@ class Referee
       UpdateRadarFeedback();
     }
     this->data_.status = Status::RUNNING;
-    last_valid_frame_ms_.store(Now());
-    has_valid_frame_.store(true);
+    const uint32_t NOW = Now();
+    if (host_)
+    {
+      LibXR::Mutex::LockGuard host_lock(host_->mutex);
+      host_->converter.Update(COMMAND, data_, NOW);
+      last_valid_frame_ms_.store(NOW);
+      has_valid_frame_.store(true);
+    }
+    else
+    {
+      last_valid_frame_ms_.store(NOW);
+      has_valid_frame_.store(true);
+    }
     return true;
   }
 
@@ -2591,11 +2617,47 @@ class Referee
     this->robot_game_referee_pack_.sentry_pos = this->data_.sentry_pos;
     this->robot_game_referee_pack_.robot_pos = this->data_.robot_pos;
     this->robot_game_referee_topic_.Publish(this->robot_game_referee_pack_);
+    if (host_)
+    {
+      // Only the UART thread reads or writes the auto-aim payload.
+      host_->autoaim.Publish(host_->converter.AutoAim());
+    }
     UpdateRadarPack();
     this->radar_pack_topic_.Publish(this->radar_pack_);
   }
 
  private:
+  struct HostOutput
+  {
+    HostOutput(const char* sentry_topic, const char* autoaim_topic)
+        : decision(LibXR::Topic::CreateTopic<RefereeWire::RefereePackWire>(
+              sentry_topic, nullptr, true)),
+          autoaim(LibXR::Topic::CreateTopic<RefereeWire::RobotGameRefereePack>(
+              autoaim_topic, nullptr, true))
+    {
+    }
+
+    LibXR::Topic decision;
+    LibXR::Topic autoaim;
+    LibXR::Mutex mutex;
+    RefereeWire::Converter converter;
+    RefereeWire::RefereePackWire snapshot{};
+  };
+
+  static void PublishDecision(Referee* ref)
+  {
+    if (!ref->has_valid_frame_.load())
+    {
+      return;
+    }
+    auto& host = *ref->host_;
+    {
+      LibXR::Mutex::LockGuard lock(host.mutex);
+      host.converter.Snapshot(host.snapshot, Now(), ref->GetStatus() == Status::RUNNING);
+    }
+    host.decision.Publish(host.snapshot);
+  }
+
   static uint32_t Now()
   {
     return static_cast<uint32_t>(LibXR::Timebase::GetMilliseconds());
@@ -2853,6 +2915,7 @@ class Referee
     uint8_t buf_[304]; /* cmd ID + max 300-byte payload + CRC16 */
   } pack_{};
   Data data_{}; /* 数据包本体 */
+  std::unique_ptr<HostOutput> host_;
   LibXR::Topic chassispack_topic_;
   ChassisPack cp_{}; /* 发给底盘的数据包缓冲 */
   LibXR::Topic launcherpack_topic_;
