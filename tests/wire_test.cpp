@@ -34,10 +34,10 @@ int main()
                              115200,
                              "chassis_ref",
                              "launcher_ref",
-                             "robot_game_internal",
+                             "robot_game_ref",
                              "radar_ref",
                              LibXR::Thread::Priority::MEDIUM};
-  Referee ref(uart, PARAM, "sentry_ref", "robot_game_ref");
+  Referee ref(uart, PARAM, "sentry_ref");
   auto& messages = LibXR::Topic::messages;
   LibXR::Timer::tick();
   assert(messages.empty());
@@ -75,7 +75,7 @@ int main()
   Bytes status{107, 2, 10, 1, 20, 2, 10, 0, 44, 1, 80, 0, 0, 0, 0xF0, 0x41, 5};
   assert(receive(ref, uart, 0x0201, status));
   const auto& aim = messages.at("robot_game_ref");
-  assert(aim.size() == 117 && messages.at("robot_game_internal").size() == 116);
+  assert(aim.size() == 117 && !messages.contains("robot_game_internal"));
   Bytes field(8);
   put(field, 0,
       1U | 2U << 1 | 1U << 3 | 4U << 5 | 3U << 8 | 1U << 11 | 2U << 14 | 1U << 17 |
@@ -196,15 +196,31 @@ int main()
   assert(receive(ref, uart, 0x0001, {0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
   assert(snapshot()[133] == 255 && snapshot()[18] == 255 && aim[103] == 2);
 
+  assert(receive(ref, uart, 0x0201, status));
+  // A new robot status may not restore any RFID or outpost data from the last match.
+  assert(aim[36] == 0 && aim[38] == 0 && aim[116] == 2);
+  for (size_t i = 29; i < 34; ++i)
+  {
+    assert(aim[i] == 0);
+  }
+
   // 2027 reserves bit 4. Bits 5 and 11 carry the two sentry marks.
   assert(receive(ref, uart, 0x020C, {0x30, 0x08}));
   assert(aim[113] == 0x10 && aim[114] == 0x02);
-  auto& payload = ref.host_->converter.AutoAim();
+  auto& payload = ref.robot_game_referee_pack_;
   payload.shot_seq = UINT16_MAX;
   payload.hurt_seq = UINT8_MAX;
   assert(receive(ref, uart, 0x0207, SHOT));
   assert(aim[103] == 0 && aim[104] == 0 && aim[116] == 255);
   assert(receive(ref, uart, 0x0206, Bytes(7)));
   assert(aim[116] == 0);
+  // Older products can request a second name for the same 117-byte summary.
+  auto old_param = PARAM;
+  old_param.referee_robot_game_tp_name = "robot_game_internal";
+  Referee alias(uart, old_param, "sentry_ref", "robot_game_ref");
+  assert(receive(alias, uart, 0x0201, status));
+  assert(messages.at("robot_game_internal") == messages.at("robot_game_ref"));
+  assert(messages.at("robot_game_internal").size() == 117);
+  assert(snapshot().size() == 310);
   std::puts("310-byte decision and 117-byte auto-aim payload checks passed");
 }

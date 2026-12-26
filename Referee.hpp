@@ -1,7 +1,5 @@
 #pragma once
 
-#include <memory>
-
 // clang-format off
 /* === MODULE MANIFEST V2 ===
 module_description: RoboMaster 裁判系统（2027 V1.0.0 协议）串口收发模块：解析数据并发布 Topic，发送客户端 UI 与哨兵、雷达决策 / RoboMaster referee system (2027 V1.0.0 protocol) UART Module that parses data, publishes Topics and sends client UI and sentry and radar decisions
@@ -10,12 +8,15 @@ depends: []
 // clang-format on
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <memory>
+#include <optional>
 
 #include "RefereeTypes.hpp"
-#include "RefereeWire.hpp"
 #include "crc.hpp"
 #include "libxr_def.hpp"
 #include "libxr_time.hpp"
@@ -473,13 +474,7 @@ class Referee
    * @brief 0x0207 实时射击数据，弹丸发射后发送。
    *        0x0207 real-time shooting data, sent after a projectile is fired.
    */
-  struct [[gnu::packed]] LauncherData
-  {
-    uint8_t bullet_type;   /* 弹丸类型 */
-    uint8_t launcherer_id; /* 发射机构 ID */
-    uint8_t bullet_freq;   /* 弹丸射速 Hz */
-    float bullet_speed;    /* 弹丸初速度 m/s */
-  };
+  using LauncherData = RefereeTypes::LauncherData;
 
   /**
    * @brief 0x0208 允许发弹量，10 Hz。
@@ -931,6 +926,9 @@ class Referee
    */
   using RobotGameRefereePack = RefereeTypes::RobotGameRefereePack;
 
+  /** @brief 哨兵决策摘要 / Sentry decision summary. */
+  using SentryRefereePack = RefereeTypes::SentryRefereePack;
+
   /**
    * @brief 雷达数据包，含地面机器人位置与本机位置。
    *        Radar data packet with the ground robot positions and the position of this
@@ -1095,9 +1093,10 @@ class Referee
    *             UART connected to the referee system or the video link.
    * @param param 构造参数。
    *              Construction parameters.
-   * @param sentry_topic Optional 310-byte decision output, enabled with autoaim_topic.
-   * @param autoaim_topic Optional 117-byte auto-aim output, distinct from the internal
-   *                      referee_robot_game_tp_name used by robot modules.
+   * @param sentry_topic 每 50 ms 发布的 310 字节决策 Topic，nullptr 关闭。
+   *                     Optional 310-byte decision Topic published every 50 ms.
+   * @param autoaim_topic 旧配置可指定第二个名称，共用同一份 117 字节摘要。
+   *                      Optional second name for the same 117-byte summary.
    */
   Referee(LibXR::UART& uart,
           const Param& param = {.task_stack_depth_uart = 2048,
@@ -1125,9 +1124,16 @@ class Referee
     data_.sentry_dec_data.current_state = static_cast<uint32_t>(State::GUERRILLA);
     uart_->SetConfig({param.baudrate, LibXR::UART::Parity::NO_PARITY, 8, 1});
 
-    if (sentry_topic != nullptr && autoaim_topic != nullptr)
+    ResetMatchSummaries();
+    if (autoaim_topic != nullptr &&
+        std::strcmp(autoaim_topic, param.referee_robot_game_tp_name) != 0)
     {
-      host_ = std::make_unique<HostOutput>(sentry_topic, autoaim_topic);
+      autoaim_alias_ =
+          LibXR::Topic::CreateTopic<RobotGameRefereePack>(autoaim_topic, nullptr, true);
+    }
+    if (sentry_topic != nullptr)
+    {
+      decision_output_ = std::make_unique<DecisionOutput>(sentry_topic);
       // The UART scanner can block during a disconnect. Keep expiring positions and
       // reporting offline status independently of incoming referee traffic.
       auto timer = LibXR::Timer::CreateTask(PublishDecision, this, 50U);
@@ -2192,6 +2198,15 @@ class Referee
 
     LibXR::Mutex::LockGuard lock(tx_data_mutex_);
 
+    // The timer only takes the decision lock. A blocking TX must not hold up expiry.
+    std::optional<LibXR::Mutex::LockGuard> decision_lock;
+    if (decision_output_)
+    {
+      decision_lock.emplace(decision_output_->mutex);
+    }
+    auto& aim = robot_game_referee_pack_;
+    auto& decision = sentry_referee_pack_;
+    const uint32_t NOW = Now();
     switch (static_cast<CommandID>(CMD_ID))
     {
       case CommandID::REF_CMD_ID_GAME_STATUS:
@@ -2206,6 +2221,14 @@ class Referee
         {
           ResetDecisionSessionLocked();
         }
+        if (PREVIOUS >= 4 && data_.game_status.game_progress <= 1)
+        {
+          // Clear previous-match positions, targets, exchange feedback and radar data.
+          ResetMatchSummaries();
+        }
+        aim.game_status = data_.game_status;
+        decision.game_progress = aim.game_status.game_progress;
+        decision.stage_remain_time = aim.game_status.stage_remain_time;
         break;
       }
 
@@ -2226,6 +2249,19 @@ class Referee
         {
           return false;
         }
+        const auto& hp = data_.game_robot_hp;
+        decision.ally_base_hp = aim.red_base = hp.ally_base_hp;
+        decision.ally_1_hp = hp.ally_heavy_hp;
+        decision.ally_3_hp = hp.ally_3_hp;
+        decision.ally_4_hp = hp.ally_4_hp;
+        decision.ally_7_hp = hp.ally_sentry_hp;
+        decision.enemy_base_hp = hp.enemy_base_hp;
+        decision.outpost_r_hp = hp.outpost_r_hp;
+        decision.outpost_b_hp = hp.outpost_b_hp;
+        decision.damage_difference = hp.damage_difference;
+        decision.ally_control_degree = hp.ally_control_degree;
+        decision.enemy_control_degree = hp.enemy_control_degree;
+        UpdateSide();
         break;
       }
 
@@ -2236,6 +2272,7 @@ class Referee
         {
           return false;
         }
+        UpdateField(data_.field_event.event_data, data_.field_event.event_data_2);
         break;
       }
 
@@ -2266,6 +2303,25 @@ class Referee
         {
           return false;
         }
+        const auto& s = data_.robot_status;
+        aim.robot_status = {s.robot_id,
+                            s.robot_level,
+                            s.remain_hp,
+                            s.max_hp,
+                            s.shooter_cooling_value,
+                            s.shooter_heat_limit,
+                            s.chassis_power_limit,
+                            s.power_gimbal_output,
+                            s.power_chassis_output,
+                            s.power_launcher_output,
+                            0};
+        decision.robot_level = s.robot_level;
+        decision.remain_hp = s.remain_hp;
+        decision.max_hp = s.max_hp;
+        decision.self_shooter_barrel_heat_limit = s.shooter_heat_limit;
+        decision.self_shooter_barrel_cooling_value = s.shooter_cooling_value;
+        robot_id_.store(s.robot_id);
+        UpdateSide();
         break;
       }
 
@@ -2276,6 +2332,9 @@ class Referee
         {
           return false;
         }
+        decision.self_17mm_barrel_heat = aim.launcher_17_heat =
+            data_.power_heat.launcher_id1_17_heat;
+        aim.launcher_42_heat = data_.power_heat.launcher_42_heat;
         break;
       }
 
@@ -2286,6 +2345,7 @@ class Referee
         {
           return false;
         }
+        aim.robot_pos = data_.robot_pos;
         break;
       }
 
@@ -2296,6 +2356,14 @@ class Referee
         {
           return false;
         }
+        const auto& b = data_.robot_buff;
+        decision.self_cooling_buff = b.cooling_acc;
+        // The 2027 frame no longer includes the legacy energy flags.
+        aim.robot_buff.healing_buff = b.healing_buff;
+        aim.robot_buff.cooling_acc = b.cooling_acc;
+        aim.robot_buff.defense_buff = b.defense_buff;
+        aim.robot_buff.vulnerability_buff = b.vulnerability_buff;
+        aim.robot_buff.attack_buff = b.attack_buff;
         break;
       }
 
@@ -2306,6 +2374,8 @@ class Referee
         {
           return false;
         }
+        aim.robot_damage = {data_.robot_damage.armor_id, data_.robot_damage.damage_type};
+        ++aim.hurt_seq;
         break;
       }
 
@@ -2316,6 +2386,8 @@ class Referee
         {
           return false;
         }
+        aim.launcher_data = data_.launcher_data;
+        ++aim.shot_seq;
         break;
       }
 
@@ -2326,6 +2398,9 @@ class Referee
         {
           return false;
         }
+        decision.bullet_17_remain = aim.bullet_17_remain =
+            data_.bullet_remain.bullet_17_remain;
+        decision.remaining_gold_coin = data_.bullet_remain.coin_remain;
         break;
       }
 
@@ -2336,6 +2411,8 @@ class Referee
         {
           return false;
         }
+        rfid_received_ = true;
+        UpdateSide();
         break;
       }
 
@@ -2356,6 +2433,20 @@ class Referee
         {
           return false;
         }
+        const auto& p = data_.sentry_pos;
+        aim.sentry_pos = {
+            p.heavy_x,      p.heavy_y,      0, 0, p.standard_3_x, p.standard_3_y,
+            p.standard_4_x, p.standard_4_y, 0, 0};
+        ally_ms_ = NOW;
+        const auto HEAVY = Position(p.heavy_x, p.heavy_y);
+        const auto THIRD = Position(p.standard_3_x, p.standard_3_y);
+        const auto FOURTH = Position(p.standard_4_x, p.standard_4_y);
+        decision.heavy_x = HEAVY.x;
+        decision.heavy_y = HEAVY.y;
+        decision.standard_3_x = THIRD.x;
+        decision.standard_3_y = THIRD.y;
+        decision.standard_4_x = FOURTH.x;
+        decision.standard_4_y = FOURTH.y;
         break;
       }
 
@@ -2366,6 +2457,15 @@ class Referee
         {
           return false;
         }
+        const auto& m = data_.radar_mark_progress;
+        aim.radar_mark.mark_enemy_hero_state = m.mark_enemy_heavy_state;
+        aim.radar_mark.mark_enemy_standard_3_state = m.mark_enemy_standard_3_state;
+        aim.radar_mark.mark_enemy_standard_4_state = m.mark_enemy_standard_4_state;
+        aim.radar_mark.mark_enemy_sentry_state = m.mark_enemy_sentry_state;
+        aim.radar_mark.mark_own_hero_state = m.mark_own_heavy_state;
+        aim.radar_mark.mark_own_standard_3_state = m.mark_own_standard_3_state;
+        aim.radar_mark.mark_own_standard_4_state = m.mark_own_standard_4_state;
+        aim.radar_mark.mark_own_sentry_state = m.mark_own_sentry_state;
         break;
       }
 
@@ -2376,6 +2476,34 @@ class Referee
         {
           return false;
         }
+        const auto& s = data_.sentry_decision;
+        // 0x020D reports four-bit confirmations. Never substitute a requested purchase.
+        decision.exchanged_bullet_num = s.exchanged_bullet_num;
+        decision.exchanged_bullet_times = s.exchanged_bullet_times;
+        decision.exchanged_blood_times = s.exchanged_blood_times;
+        decision.current_state = s.current_state == 0 ? 3 : s.current_state;
+        decision.own_mech_state = s.own_mech_state;
+        decision.out_of_combat = s.out_of_combat;
+        decision.team_allowance_left = s.team_bullet_allowance;
+        decision.posture_strengthened = s.enhanced_state;
+        decision.attack_pose_remain_s = s.attack_time;
+        decision.defence_pose_remain_s = s.defend_time;
+        decision.move_pose_remain_s = s.move_time;
+        decision.strengthened_attack_remain_s = s.enhanced_attack_time;
+        decision.strengthened_defence_remain_s = s.enhanced_defend_time;
+        decision.strengthened_move_remain_s = s.enhanced_move_time;
+        aim.sentry_info = {s.exchanged_bullet_num,
+                           s.exchanged_bullet_times,
+                           s.exchanged_blood_times,
+                           s.could_risen_free,
+                           s.could_risen_exchanged,
+                           s.risen_cost,
+                           0,
+                           decision.current_state,
+                           s.own_mech_state,
+                           0,
+                           0};
+        UpdateSentryFeedback();
         break;
       }
 
@@ -2386,6 +2514,7 @@ class Referee
         {
           return false;
         }
+        UpdateRadarFeedback();
         break;
       }
 
@@ -2416,6 +2545,14 @@ class Referee
         {
           return false;
         }
+        const auto& m = data_.client_map;
+        const bool VALID = m.robot_id == 0 && ValidPoint(m.position_x, m.position_y);
+        decision.map_target_x = VALID ? m.position_x : 0;
+        decision.map_target_y = VALID ? m.position_y : 0;
+        map_command_.command = m;
+        ++map_command_.receive_sequence;
+        map_command_.received_at_ms = NOW;
+        map_command_available_ = true;
         break;
       }
 
@@ -2426,6 +2563,7 @@ class Referee
         {
           return false;
         }
+        UpdateEnemies(data_.map_robot_data, NOW);
         break;
       }
 
@@ -2481,6 +2619,7 @@ class Referee
         {
           return false;
         }
+        UpdateEnemies(data_.radar_enemy_robot_pos, NOW);
         break;
       }
 
@@ -2491,6 +2630,11 @@ class Referee
         {
           return false;
         }
+        const auto& h = data_.radar_enemy_robot_hp;
+        decision.enemy_hp[0] = h.enemy_heavy_hp;
+        decision.enemy_hp[1] = h.enemy_infantry_3_hp;
+        decision.enemy_hp[2] = h.enemy_infantry_4_hp;
+        decision.enemy_hp[3] = h.enemy_sentry_hp;
         break;
       }
 
@@ -2501,6 +2645,11 @@ class Referee
         {
           return false;
         }
+        const auto& b = data_.radar_enemy_bullet;
+        decision.enemy_bullet_17_remain[0] = b.enemy_heavy_bullet;
+        decision.enemy_bullet_17_remain[1] = b.enemy_infantry_3_bullet;
+        decision.enemy_bullet_17_remain[2] = b.enemy_infantry_4_bullet;
+        decision.enemy_bullet_17_remain[3] = b.enemy_sentry_bullet;
         break;
       }
 
@@ -2511,6 +2660,8 @@ class Referee
         {
           return false;
         }
+        decision.enemy_coins_remaining = data_.radar_enemy_state.enemy_remain_coins;
+        decision.enemy_coins_cumulative = data_.radar_enemy_state.enemy_coins_total;
         break;
       }
 
@@ -2521,6 +2672,22 @@ class Referee
         {
           return false;
         }
+        const auto& b = data_.radar_robot_buff;
+        UpdateBuff(0, b.enemy_heavy_health, b.enemy_heavy_heat, b.enemy_heavy_protection,
+                   b.enemy_heavy_neg_protection, b.enemy_heavy_attact,
+                   b.enemy_heavy_status);
+        UpdateBuff(1, b.enemy_infantry_3_health, b.enemy_infantry_3_heat,
+                   b.enemy_infantry_3_protection, b.enemy_infantry_3_neg_protection,
+                   b.enemy_infantry_3_attact, b.enemy_infantry_3_status);
+        UpdateBuff(2, b.enemy_infantry_4_health, b.enemy_infantry_4_heat,
+                   b.enemy_infantry_4_protection, b.enemy_infantry_4_neg_protection,
+                   b.enemy_infantry_4_attact, b.enemy_infantry_4_status);
+        UpdateBuff(3, b.enemy_sentry_health, b.enemy_sentry_heat,
+                   b.enemy_sentry_protection, b.enemy_sentry_neg_protection,
+                   b.enemy_sentry_attact, b.enemy_sentry_status);
+        decision.enemy_sentry_posture =
+            b.enemy_sentry_state >= 1 && b.enemy_sentry_state <= 6 ? b.enemy_sentry_state
+                                                                   : UINT8_MAX;
         break;
       }
 
@@ -2540,40 +2707,9 @@ class Referee
         return false;
       }
     }
-    const auto COMMAND = static_cast<CommandID>(CMD_ID);
-    if (COMMAND == CommandID::REF_CMD_ID_ROBOT_STATUS)
-    {
-      robot_id_.store(data_.robot_status.robot_id);
-    }
-    if (COMMAND == CommandID::REF_CMD_ID_CLIENT_MAP)
-    {
-      map_command_.command = data_.client_map;
-      ++map_command_.receive_sequence;
-      map_command_.received_at_ms = Now();
-      map_command_available_ = true;
-    }
-    if (COMMAND == CommandID::REF_CMD_ID_SENTRY_DECISION)
-    {
-      UpdateSentryFeedback();
-    }
-    if (COMMAND == CommandID::REF_CMD_ID_RADAR_DECISION)
-    {
-      UpdateRadarFeedback();
-    }
-    this->data_.status = Status::RUNNING;
-    const uint32_t NOW = Now();
-    if (host_)
-    {
-      LibXR::Mutex::LockGuard host_lock(host_->mutex);
-      host_->converter.Update(COMMAND, data_, NOW);
-      last_valid_frame_ms_.store(NOW);
-      has_valid_frame_.store(true);
-    }
-    else
-    {
-      last_valid_frame_ms_.store(NOW);
-      has_valid_frame_.store(true);
-    }
+    data_.status = Status::RUNNING;
+    last_valid_frame_ms_.store(NOW);
+    has_valid_frame_.store(true);
     return true;
   }
 
@@ -2597,51 +2733,26 @@ class Referee
     this->lp_.dc = this->data_.dart_client;
     this->lp_.ph = this->data_.power_heat;
     this->launcherpack_topic_.Publish(this->lp_);
-    this->robot_game_referee_pack_.robot_status = this->data_.robot_status;
-    this->robot_game_referee_pack_.game_status = this->data_.game_status;
-    this->robot_game_referee_pack_.sentry_info = this->data_.sentry_decision;
-    this->robot_game_referee_pack_.rfid = this->data_.rfid;
-    this->robot_game_referee_pack_.bullet_17_remain =
-        this->data_.bullet_remain.bullet_17_remain;
-    this->robot_game_referee_pack_.outpost_r_hp = this->data_.game_robot_hp.outpost_r_hp;
-    this->robot_game_referee_pack_.outpost_b_hp = this->data_.game_robot_hp.outpost_b_hp;
-    this->robot_game_referee_pack_.ally_base_hp = this->data_.game_robot_hp.ally_base_hp;
-    this->robot_game_referee_pack_.enemy_base_hp =
-        this->data_.game_robot_hp.enemy_base_hp;
-    this->robot_game_referee_pack_.damage_difference =
-        this->data_.game_robot_hp.damage_difference;
-    this->robot_game_referee_pack_.ally_control_degree =
-        this->data_.game_robot_hp.ally_control_degree;
-    this->robot_game_referee_pack_.enemy_control_degree =
-        this->data_.game_robot_hp.enemy_control_degree;
-    this->robot_game_referee_pack_.sentry_pos = this->data_.sentry_pos;
-    this->robot_game_referee_pack_.robot_pos = this->data_.robot_pos;
-    this->robot_game_referee_topic_.Publish(this->robot_game_referee_pack_);
-    if (host_)
+    robot_game_referee_topic_.Publish(robot_game_referee_pack_);
+    if (autoaim_alias_)
     {
-      // Only the UART thread reads or writes the auto-aim payload.
-      host_->autoaim.Publish(host_->converter.AutoAim());
+      autoaim_alias_->Publish(robot_game_referee_pack_);
     }
     UpdateRadarPack();
     this->radar_pack_topic_.Publish(this->radar_pack_);
   }
 
  private:
-  struct HostOutput
+  struct DecisionOutput
   {
-    HostOutput(const char* sentry_topic, const char* autoaim_topic)
-        : decision(LibXR::Topic::CreateTopic<RefereeWire::RefereePackWire>(
-              sentry_topic, nullptr, true)),
-          autoaim(LibXR::Topic::CreateTopic<RefereeWire::RobotGameRefereePack>(
-              autoaim_topic, nullptr, true))
+    explicit DecisionOutput(const char* name)
+        : topic(LibXR::Topic::CreateTopic<SentryRefereePack>(name, nullptr, true))
     {
     }
 
-    LibXR::Topic decision;
-    LibXR::Topic autoaim;
+    LibXR::Topic topic;
     LibXR::Mutex mutex;
-    RefereeWire::Converter converter;
-    RefereeWire::RefereePackWire snapshot{};
+    SentryRefereePack snapshot{};
   };
 
   static void PublishDecision(Referee* ref)
@@ -2650,12 +2761,197 @@ class Referee
     {
       return;
     }
-    auto& host = *ref->host_;
+    auto& output = *ref->decision_output_;
     {
-      LibXR::Mutex::LockGuard lock(host.mutex);
-      host.converter.Snapshot(host.snapshot, Now(), ref->GetStatus() == Status::RUNNING);
+      LibXR::Mutex::LockGuard lock(output.mutex);
+      ref->ExpirePositions(Now());
+      ref->sentry_referee_pack_.referee_alive = ref->GetStatus() == Status::RUNNING;
+      output.snapshot = ref->sentry_referee_pack_;
     }
-    host.decision.Publish(host.snapshot);
+    output.topic.Publish(output.snapshot);
+  }
+
+  void ExpirePositions(uint32_t now)
+  {
+    if (now - ally_ms_ > 1000U)
+    {
+      ClearAllies();
+    }
+    if (now - enemy_ms_ > 1000U)
+    {
+      ClearEnemies();
+    }
+  }
+
+  void ClearEnemies()
+  {
+    auto& decision = sentry_referee_pack_;
+    for (size_t i = 0; i < 4; ++i)
+    {
+      decision.enemy_x[i] = decision.enemy_y[i] = UNKNOWN;
+    }
+  }
+
+  void ResetMatchSummaries()
+  {
+    auto& decision = sentry_referee_pack_;
+    auto& aim = robot_game_referee_pack_;
+    const auto SHOTS = aim.shot_seq;
+    const auto HITS = aim.hurt_seq;
+    decision = {};
+    aim = {};
+    aim.shot_seq = SHOTS;
+    aim.hurt_seq = HITS;
+    rfid_received_ = false;
+    field_received_ = false;
+    decision.current_state = 3;
+    aim.sentry_info.current_state = 3;
+    decision.team_allowance_left = UINT16_MAX;
+    decision.enemy_sentry_posture = UINT8_MAX;
+    ClearAllies();
+    ClearEnemies();
+    for (size_t i = 0; i < 4; ++i)
+    {
+      decision.enemy_hp[i] = decision.enemy_bullet_17_remain[i] = UINT16_MAX;
+      decision.enemy_major_status[i] = UINT8_MAX;
+    }
+  }
+
+  static constexpr float UNKNOWN = std::numeric_limits<float>::quiet_NaN();
+  struct Point
+  {
+    float x, y;
+  };
+
+  static bool ValidPoint(float x, float y)
+  {
+    return std::isfinite(x) && std::isfinite(y) && x >= 0 && y >= 0 && (x != 0 || y != 0);
+  }
+
+  static Point Position(float x, float y)
+  {
+    return ValidPoint(x, y) ? Point{x, y} : Point{UNKNOWN, UNKNOWN};
+  }
+
+  void ClearAllies()
+  {
+    auto& decision = sentry_referee_pack_;
+    decision.heavy_x = decision.heavy_y = UNKNOWN;
+    decision.standard_3_x = decision.standard_3_y = UNKNOWN;
+    decision.standard_4_x = decision.standard_4_y = UNKNOWN;
+  }
+
+  template <typename Positions>
+  void UpdateEnemies(const Positions& p, uint32_t now)
+  {
+    auto& decision = sentry_referee_pack_;
+    // Both 0x0305 and 0x0A01 carry all four pairs in centimetres.
+    const auto SET = [&decision](size_t i, uint16_t x, uint16_t y)
+    {
+      const auto POINT = (x == UINT16_MAX || y == UINT16_MAX)
+                             ? Point{UNKNOWN, UNKNOWN}
+                             : Position(x / 100.0f, y / 100.0f);
+      decision.enemy_x[i] = POINT.x;
+      decision.enemy_y[i] = POINT.y;
+    };
+    SET(0, p.enemy_heavy_x, p.enemy_heavy_y);
+    SET(1, p.enemy_infantry_3_x, p.enemy_infantry_3_y);
+    SET(2, p.enemy_infantry_4_x, p.enemy_infantry_4_y);
+    SET(3, p.enemy_sentry_x, p.enemy_sentry_y);
+    enemy_ms_ = now;
+  }
+
+  void UpdateBuff(size_t i, uint8_t healing, uint16_t cooling, uint8_t defence,
+                  uint8_t negative, uint16_t attack, uint8_t status)
+  {
+    auto& decision = sentry_referee_pack_;
+    decision.enemy_healing_buff[i] = healing;
+    decision.enemy_cooling_buff[i] = cooling;
+    decision.enemy_defence_buff[i] = defence;
+    decision.enemy_neg_defence[i] = negative;
+    decision.enemy_attack_buff[i] = attack;
+    decision.enemy_major_status[i] = status <= 3 ? status : UINT8_MAX;
+  }
+
+  void UpdateField(uint32_t f, uint32_t g)
+  {
+    auto& decision = sentry_referee_pack_;
+    // 2027 table 1-9. Preserve fixed field sides and the "unobserved" codes 3/4.
+    decision.supply_zone_active = f & 1;
+    decision.small_energy_state = (f >> 1) & 3;
+    decision.big_energy_state = (f >> 3) & 3;
+    decision.fortress_r_state = (f >> 5) & 7;
+    decision.fortress_b_state = (f >> 8) & 7;
+    decision.base_gain_r_state = (f >> 11) & 7;
+    decision.base_gain_b_state = (f >> 14) & 7;
+    decision.own_highland_gain = (f >> 17) & 1;
+    decision.central_highland_r_state = (f >> 18) & 3;
+    decision.central_highland_b_state = (f >> 20) & 3;
+    decision.outpost_gain_r_state = (f >> 22) & 7;
+    decision.outpost_gain_b_state = (f >> 25) & 7;
+    decision.outpost_r_control = (f >> 28) & 3;
+    decision.outpost_b_control = (f >> 30) & 3;
+    decision.base_r_control = g & 3;
+    decision.base_b_control = (g >> 2) & 3;
+    field_received_ = true;
+    UpdateSide();
+  }
+
+  void UpdateSide()
+  {
+    auto& decision = sentry_referee_pack_;
+    auto& aim = robot_game_referee_pack_;
+    const auto ID = static_cast<RobotID>(aim.robot_status.robot_id);
+    const bool RED = ID == RobotID::REF_BOT_RED_SENTRY;
+    const bool BLUE = ID == RobotID::REF_BOT_BLU_SENTRY;
+    aim.our_outpose = RED ? decision.outpost_r_hp : (BLUE ? decision.outpost_b_hp : 0);
+    // GlobalUnitStatus expresses control relative to each base's original owner.
+    if (field_received_ && (RED || BLUE))
+    {
+      const auto OWN = RED ? decision.base_r_control : decision.base_b_control;
+      const auto ENEMY = RED ? decision.base_b_control : decision.base_r_control;
+      decision.ally_base_shield = OWN == 0 ? 1 : (OWN == 2 ? 2 : 0);
+      decision.enemy_base_shield = ENEMY == 2 ? 1 : (ENEMY == 1 ? 2 : 0);
+    }
+    else
+    {
+      decision.ally_base_shield = decision.enemy_base_shield = 0;
+    }
+    // 2027 table 1-19 -> legacy RFID. Map only equivalent locations. New middle
+    // zones, removed slopes, engineer and ambiguous supply subdivisions stay clear.
+    if (!rfid_received_)
+    {
+      return;
+    }
+    const uint32_t F = data_.rfid.rfid_status;
+    const uint16_t G = data_.rfid.rfid_status_2;
+    auto& r = aim.rfid;
+    const auto BIT = [F](unsigned bit) { return (F >> bit) & 1U; };
+    r.own_base = RED ? BIT(2) : (BLUE && BIT(3));
+    r.own_highland_center = RED ? BIT(6) : (BLUE && BIT(7));
+    r.enemy_highland_center = RED ? BIT(7) : (BLUE && BIT(6));
+    r.own_fortress = RED ? BIT(4) : (BLUE && BIT(5));
+    r.enemy_fortress = RED ? BIT(5) : (BLUE && BIT(4));
+    r.own_outpost = RED ? BIT(8) : (BLUE && BIT(9));
+    r.enemy_outpost = RED ? BIT(9) : (BLUE && BIT(8));
+    r.own_assemble = BIT(1);
+    r.center_resource_rmul = BIT(13);
+    r.own_terrain_crossing_down_r2b2 = BIT(14);
+    r.own_terrain_crossing_up_r2b2 = BIT(15);
+    r.enemy_terrain_crossing_down_r2b2 = BIT(16);
+    r.enemy_terrain_crossing_up_r2b2 = BIT(17);
+    r.own_terrain_crossing_down_r3b3 = BIT(18);
+    r.own_terrain_crossing_up_r3b3 = BIT(19);
+    r.enemy_terrain_crossing_down_r3b3 = BIT(20);
+    r.enemy_terrain_crossing_up_r3b3 = BIT(21);
+    r.own_tunnel_cross_down = BIT(22);
+    r.own_tunnel_cross_up = BIT(24);
+    r.own_tunnel_trapezium_down = BIT(25);
+    r.own_tunnel_trapezium_up = BIT(27);
+    r.enemy_tunnel_cross_down = G & 1;
+    r.enemy_tunnel_cross_up = (G >> 2) & 1;
+    r.enemy_tunnel_trapezium_down = (G >> 3) & 1;
+    r.enemy_tunnel_trapezium_up = (G >> 5) & 1;
   }
 
   static uint32_t Now()
@@ -2915,13 +3211,19 @@ class Referee
     uint8_t buf_[304]; /* cmd ID + max 300-byte payload + CRC16 */
   } pack_{};
   Data data_{}; /* 数据包本体 */
-  std::unique_ptr<HostOutput> host_;
   LibXR::Topic chassispack_topic_;
   ChassisPack cp_{}; /* 发给底盘的数据包缓冲 */
   LibXR::Topic launcherpack_topic_;
   LauncherPack lp_{}; /* 发给发射的数据包缓冲 */
   LibXR::Topic robot_game_referee_topic_;
-  RobotGameRefereePack robot_game_referee_pack_{}; /* 裁判系统摘要包缓冲 */
+  std::optional<LibXR::Topic> autoaim_alias_;
+  RobotGameRefereePack robot_game_referee_pack_{};
+  SentryRefereePack sentry_referee_pack_{};
+  std::unique_ptr<DecisionOutput> decision_output_;
+  bool field_received_ = false;
+  bool rfid_received_ = false;
+  uint32_t ally_ms_ = 0;
+  uint32_t enemy_ms_ = 0;
   LibXR::Topic radar_pack_topic_;
   RadarPack radar_pack_{};
 

@@ -21,7 +21,10 @@ int main()
   assert(ref.data_.robot_status.power_chassis_output == 1);
   assert(ref.data_.robot_status.power_launcher_output == 1);
   assert(ref.data_.robot_status.remain_hp == 0x1234);
-  assert(LibXR::Topic::messages.at("robot_game_ref").size() == 116);
+  const auto& aim = LibXR::Topic::messages.at("robot_game_ref");
+  assert(aim.size() == 117 && aim[12] == 7);
+  assert(!LibXR::Timer::tick);
+  assert(!LibXR::Topic::messages.contains("sentry_ref"));
   assert(LibXR::Topic::messages.at("radar_ref").size() == sizeof(Referee::RadarPack));
 
   // Fixed payloads must have exactly the 2027 size: reject old and overlong layouts.
@@ -66,16 +69,17 @@ int main()
   assert(ref.data_.client_map.cmd_source == 0x167);
   assert(receive(ref, uart, 0x0003, {0, 0, 0, 0, 0, 0, 0, 0, 0xFE, 0xFF, 0, 0,
                                      1, 0, 2, 0, 3, 0, 4, 0, 5,    0,    6, 0}));
-  assert(ref.robot_game_referee_pack_.outpost_r_hp == 1);
-  assert(ref.robot_game_referee_pack_.ally_base_hp == 2);
-  assert(ref.robot_game_referee_pack_.outpost_b_hp == 3);
-  assert(ref.robot_game_referee_pack_.enemy_base_hp == 4);
-  assert(ref.robot_game_referee_pack_.damage_difference == -2);
-  assert(ref.robot_game_referee_pack_.ally_control_degree == 5);
-  assert(ref.robot_game_referee_pack_.enemy_control_degree == 6);
+  assert(ref.data_.game_robot_hp.outpost_r_hp == 1);
+  assert(ref.data_.game_robot_hp.ally_base_hp == 2);
+  assert(ref.data_.game_robot_hp.outpost_b_hp == 3);
+  assert(ref.data_.game_robot_hp.enemy_base_hp == 4);
+  assert(ref.data_.game_robot_hp.damage_difference == -2);
+  assert(ref.data_.game_robot_hp.ally_control_degree == 5);
+  assert(ref.data_.game_robot_hp.enemy_control_degree == 6);
 
   // Independent frame oracle verifies payload, address, sequence and both CRCs.
   assert(receive(ref, uart, 0x0201, status));
+  assert(aim[36] == 1 && aim[38] == 2);
   ref.SetSwitchMode(Referee::State::ENHANCED_MOVE);
   ref.SetConfirmMechanism(true);
   assert(ref.SendSentryPack() == LibXR::ErrorCode::OK);

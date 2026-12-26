@@ -38,26 +38,34 @@ Sending: every frame carries a header CRC8, a frame CRC16 and a sequence number,
 
 ## 2. 共享消息类型 / Shared Message Types
 
-`RefereeTypes.hpp` 提供生产者拥有的 `RobotGameRefereePack` 及其组成类型（`GameStatus`、`RobotStatus`、`RobotPOS`、`RFID`、`RobotPosForSentry`、`SentryInfo`），包含 `<cstdint>`，主机端的订阅者可直接包含该头文件。`Referee::RobotGameRefereePack` 与 `Referee` 内的同名组成类型是这些类型的别名，紧凑布局共 116 字节。
+`RefereeTypes.hpp` 同时定义 2027 串口原始数据和两个紧凑摘要。主机端可以直接包含该文件。每帧通过 CRC 和长度校验后，解析分支直接更新对应的摘要字段。
 
-在构建中启用 `BUILD_TESTING` 后，目标 `referee_types_test` 在编译期检查 `RobotGameRefereePack` 的大小与字段偏移，运行方式为 `ctest -R referee_types_test`。
+- `RobotGameRefereePack` 共 117 字节，供自瞄和 `SentryProtocol` 共用。有效的 0x0207 和 0x0206 帧分别递增 `shot_seq` 和 `hurt_seq`。
+- `SentryRefereePack` 共 310 字节。启用后，从第一帧有效数据开始每 50 ms 发布一次，超过 1 秒的敌我机器人坐标标为 NaN，连续 3 秒未收到有效帧时 `referee_alive` 为 0。
 
-`RefereeTypes.hpp` provides the producer-owned `RobotGameRefereePack` and its component types (`GameStatus`, `RobotStatus`, `RobotPOS`, `RFID`, `RobotPosForSentry`, `SentryInfo`). It includes `<cstdint>`, so host-side subscribers can include the header directly. `Referee::RobotGameRefereePack` and the component types of the same names inside `Referee` are aliases of these types; the packed layout is 116 bytes.
+Host subscribers can include `RefereeTypes.hpp` directly. It defines the raw 2027 UART types and the two packed summaries. The parser updates their fields after validating each frame.
 
-With `BUILD_TESTING` enabled in the build, the target `referee_types_test` checks the size and field offsets of `RobotGameRefereePack` at compile time; it is run with `ctest -R referee_types_test`.
+- `RobotGameRefereePack` (117 bytes) is shared by auto-aim and `SentryProtocol`. Each valid 0x0207 or 0x0206 frame increments `shot_seq` or `hurt_seq`, respectively.
+- `SentryRefereePack` (310 bytes) is optional. The timer publishes every 50 ms after the first valid frame. Ally and enemy positions older than one second become NaN. After three seconds without a valid frame, `referee_alive` becomes zero.
+
+启用 `BUILD_TESTING` 后可运行 `ctest -R referee_types_test` 检查两个摘要的布局。
+
+With `BUILD_TESTING` enabled, run `ctest -R referee_types_test` to check both layouts.
 
 ## 3. 构造接口 / Constructor
 
 ```cpp
 Referee(LibXR::UART& uart,
-        CMD* cmd,
-        const Param& param = {...});  // 节选 / excerpt
+        const Param& param = {...},
+        const char* sentry_topic = nullptr,
+        const char* autoaim_topic = nullptr);  // 节选 / excerpt
 ```
 
 依赖：
 
 - `uart`：`LibXR::UART`，连接裁判系统或图传链路的串口，取自 BSP 的硬件注册（`XR_REGISTER`）。
-- `cmd`：`CMD*`，接收图传键鼠控制的 CMD 实例指针，可为 `nullptr`。
+- `sentry_topic` 指定决策输出名称，`nullptr` 关闭定时发布。
+- `autoaim_topic` 仅供旧配置指定第二个 117 字节输出名称。推荐使用 `param.referee_robot_game_tp_name` 作为唯一名称，将 `autoaim_topic` 设为 `nullptr`。
 
 配置参数（`Param`）：
 
@@ -72,7 +80,8 @@ Referee(LibXR::UART& uart,
 Dependencies:
 
 - `uart`: the `LibXR::UART` connected to the referee system or the video link, taken from the BSP's Registration (`XR_REGISTER`).
-- `cmd`: `CMD*`, pointer to the CMD instance that receives the video-link keyboard and mouse control, may be `nullptr`.
+- `sentry_topic` names the decision output. A null pointer disables periodic publication.
+- `autoaim_topic` adds a second name for the same 117-byte payload in older configurations. Use `param.referee_robot_game_tp_name` alone and leave `autoaim_topic` null for a single output.
 
 Configuration parameters (`Param`):
 
@@ -92,7 +101,8 @@ Configuration parameters (`Param`):
 | --- | --- | --- | --- |
 | `chassis_ref` | 发布 | `Referee::ChassisPack` | `RobotStatus`（等级、功率上限等）与底盘缓冲能量（J） |
 | `launcher_ref` | 发布 | `Referee::LauncherPack` | `RobotStatus`、`RobotBuff`、`LauncherData`、`DartClient`、`PowerHeat` |
-| `robot_game_ref` | 发布 | `Referee::RobotGameRefereePack` | 机器人状态、比赛状态、哨兵信息、RFID、17 mm 允许发弹量、R/B 前哨站、双方基地血量、伤害差和控制度、机器人位置 |
+| `robot_game_ref` | 发布 | `Referee::RobotGameRefereePack` | 117 字节，含比赛状态、血量、位置、热量、射击与受击事件 |
+| `sentry_ref`（可选） | 发布 | `Referee::SentryRefereePack` | 310 字节，含裁判在线状态、兑换反馈、双方目标、场地与热量 |
 | `radar_ref` | 发布 | `Referee::RadarPack` | 地面机器人位置与本机位置（x、y，单位 m） |
 
 All Topics are multi-publisher Topics with configurable names.
@@ -101,14 +111,15 @@ All Topics are multi-publisher Topics with configurable names.
 | --- | --- | --- | --- |
 | `chassis_ref` | Publish | `Referee::ChassisPack` | `RobotStatus` (level, power limit, ...) and chassis power buffer (J) |
 | `launcher_ref` | Publish | `Referee::LauncherPack` | `RobotStatus`, `RobotBuff`, `LauncherData`, `DartClient`, `PowerHeat` |
-| `robot_game_ref` | Publish | `Referee::RobotGameRefereePack` | Robot status, game status, sentry info, RFID, 17 mm allowance, R/B outpost HP, both base HP values, damage difference and control degrees, robot positions |
+| `robot_game_ref` | Publish | `Referee::RobotGameRefereePack` | 117 bytes including game state, HP, positions, heat, shots and hits |
+| `sentry_ref` (optional) | Publish | `Referee::SentryRefereePack` | 310 bytes including link status, exchange feedback, ally and enemy data, field state and heat |
 | `radar_ref` | Publish | `Referee::RadarPack` | Ground robot positions and the position of this robot (x, y in m) |
 
 ## 5. 配置示例 / Configuration Example
 
-`xrobot instance add QDU-Robomaster/Referee` 写入的实例，`uart` 填写为 BSP 中注册的串口名称，`cmd` 填写为 `QDU-Robomaster/CMD` 实例或 `nullptr`，指针依赖写成 `'&id'`；参数取自 bsp-dev-c 的 `User/RobotConfig/omni_infantry_3.yaml`：
+以下示例使用 `usart1` 接收裁判数据，自瞄与哨兵复活判断共用 `robot_game_ref`，决策订阅 `sentry_ref`。
 
-An instance written by `xrobot instance add QDU-Robomaster/Referee`, with `uart` set to a UART name registered by the BSP and `cmd` set to a `QDU-Robomaster/CMD` instance or `nullptr`, pointer dependencies written as `'&id'`; the parameters are taken from `User/RobotConfig/omni_infantry_3.yaml` of bsp-dev-c:
+This example receives frames on `usart1`. Auto-aim and sentry revival checks share `robot_game_ref`, and the decision client subscribes to `sentry_ref`.
 
 ```yaml
 modules:
@@ -116,7 +127,6 @@ modules:
     id: ref
     args:
       - uart: usart1
-      - cmd: nullptr
       - param:
           task_stack_depth_uart: 1536
           baudrate: 115200
@@ -125,6 +135,8 @@ modules:
           referee_robot_game_tp_name: "robot_game_ref"
           referee_radar_tp_name: "radar_ref"
           thread_priority_uart: LibXR::Thread::Priority::MEDIUM
+      - sentry_topic: "sentry_ref"
+      - autoaim_topic: nullptr
 ```
 
 在构造时订阅 Referee Topic 的模块（例如 `QDU-Robomaster/SuperPower`、`QDU-Robomaster/SentryProtocol`）的实例列在本实例之后。
@@ -158,10 +170,10 @@ GNU 布局；Windows MinGW 主机测试须使用 `-mno-ms-bitfields`。
   `FieldEvents` 使用表 1-9 的 `event_data` / `event_data_2`。
   `RadarEnemyState` 使用表 1-44 的 `field_status` / `interaction_status`。
   原 2025 位域名称已移除，避免沿用错误的场地含义。
-- `RobotGameRefereePack` 从 92 改为 **116 字节**。原 `our_outpose` / `red_base`
-  改为 `outpost_r_hp` / `outpost_b_hp` / `ally_base_hp` / `enemy_base_hp`，
-  并加入 `damage_difference`、`ally_control_degree`、`enemy_control_degree`。
-  R/B 指开局所在侧；上位机若直接传输该结构体，必须同步更新布局。
+- `RobotGameRefereePack` 统一为 **117 字节**。旧的 116 字节内部摘要已移除。
+  `our_outpose` 和 `red_base` 分别表示己方前哨站和己方基地血量。
+  双方前哨站、基地血量、伤害差和控制度保留在 `SentryRefereePack` 中。
+  原始 `RobotStatus` 仍保留弹速上限，自瞄的 `AutoAimRobotStatus` 占 13 字节。
 - 重装位置使用 `heavy_x` / `heavy_y`，原工程位置改为保留位。机器人 ID
   10/110 为基地，11/111 为 R/B 前哨，2/102 为保留位。
 - 哨兵 `State` 新增 `ENHANCED_ATTACK`、`ENHANCED_DEFEND`、`ENHANCED_MOVE`；

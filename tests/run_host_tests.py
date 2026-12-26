@@ -22,7 +22,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="referee-2027-") as directory:
         build = Path(directory)
         source = (module / "Referee.hpp").read_text(encoding="utf-8")
-        source = re.sub(r'^#include "(?!(?:RefereeTypes|RefereeWire)\.hpp")[^"\n]+"\n', "", source,
+        source = re.sub(r'^#include "(?!RefereeTypes\.hpp")[^"\n]+"\n', "", source,
                         flags=re.MULTILINE)
         source = source.replace(" private:", " public:")
         (build / "referee_host.hpp").write_text(
