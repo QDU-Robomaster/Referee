@@ -921,6 +921,165 @@ class Referee
   };
 
   /**
+   * @brief 上位机最新有效的累计购买、姿态及复活目标。
+   *        Fresh host purchase totals, posture and revival targets.
+   *
+   * Empty fields do not request a purchase or a posture change.
+   */
+  struct SentryTargets
+  {
+    std::optional<uint16_t> bullet_num;
+    std::optional<uint16_t> remote_bullet_times;
+    std::optional<uint16_t> remote_hp_times;
+    std::optional<State> posture;
+    std::optional<bool> buy_resurrection;
+    bool confirm_revival = false;
+  };
+
+  /** Cache generation for commands received in the current match phase. */
+  uint32_t GetSentryCommandEpoch() const { return sentry_command_epoch_.load(); }
+
+  /**
+   * @brief 发送一组最新的绝对目标，成功反馈以裁判系统 0x020D 为准。
+   *        Submit absolute targets; success is confirmed only by 0x020D.
+   *
+   * Valid fields are handled independently; an invalid-only update returns ARG_ERR.
+   * An idle update returns OK without sending. BUSY leaves the targets uncommitted
+   * when the link, match, lock or shared interaction rate slot is unavailable.
+   */
+  LibXR::ErrorCode SubmitSentryTargets(const SentryTargets& targets, uint32_t epoch)
+  {
+    if (tx_data_mutex_.TryLock() != LibXR::ErrorCode::OK)
+    {
+      return LibXR::ErrorCode::BUSY;
+    }
+    const UnlockOnReturn DATA_LOCK{tx_data_mutex_};
+    if (epoch != GetSentryCommandEpoch() || !game_status_received_ ||
+        data_.game_status.game_progress != 4 || !SentryReady() ||
+        static_cast<uint32_t>(Now() - game_status_ms_) >= 3000)
+    {
+      return LibXR::ErrorCode::BUSY;
+    }
+
+    const auto& feedback = data_.sentry_decision;
+    auto command = data_.sentry_dec_data;
+    bool invalid = false;
+    bool send = false;
+
+    // Preserve the high-water mark of possibly transmitted commands. The referee
+    // protocol does not allow a lower request value after an ambiguous UART write.
+    if (targets.bullet_num)
+    {
+      const uint16_t TARGET = *targets.bullet_num;
+      const uint16_t CONFIRMED = feedback.exchanged_bullet_num;
+      if (TARGET > 2047)
+      {
+        invalid = true;
+      }
+      else if (TARGET > CONFIRMED && TARGET >= command.buy_bullet_num)
+      {
+        if ((TARGET - CONFIRMED) % 10 != 0)
+        {
+          invalid = true;
+        }
+        else
+        {
+          command.buy_bullet_num = TARGET;
+          send = true;
+        }
+      }
+    }
+
+    const auto REMOTE_TARGET = [&invalid, &send](std::optional<uint16_t> target,
+                                                 uint8_t confirmed, uint8_t issued)
+    {
+      if (!target)
+      {
+        return issued;
+      }
+      if (*target > 15)
+      {
+        invalid = true;
+      }
+      else if (*target > confirmed && *target >= issued)
+      {
+        if (*target != static_cast<uint16_t>(confirmed) + 1)
+        {
+          invalid = true;
+        }
+        else
+        {
+          send = true;
+          return static_cast<uint8_t>(*target);
+        }
+      }
+      return issued;
+    };
+    command.remote_buy_bullet_times =
+        REMOTE_TARGET(targets.remote_bullet_times, feedback.exchanged_bullet_times,
+                      command.remote_buy_bullet_times);
+    command.romote_buy_hp_times =
+        REMOTE_TARGET(targets.remote_hp_times, feedback.exchanged_blood_times,
+                      command.romote_buy_hp_times);
+
+    const uint8_t ACTUAL_POSTURE =
+        feedback.current_state == 0
+            ? 3
+            : static_cast<uint8_t>(feedback.current_state + 3 * feedback.enhanced_state);
+    if (targets.posture)
+    {
+      const auto POSTURE = static_cast<uint8_t>(*targets.posture);
+      if (POSTURE < 1 || POSTURE > 6)
+      {
+        invalid = true;
+      }
+      else
+      {
+        send |= POSTURE != ACTUAL_POSTURE || POSTURE != command.current_state;
+        command.current_state = POSTURE;
+      }
+    }
+    else
+    {
+      command.current_state = ACTUAL_POSTURE;
+    }
+
+    const bool BUY_REVIVAL = targets.buy_resurrection.value_or(false);
+    send |= BUY_REVIVAL || targets.confirm_revival ||
+            BUY_REVIVAL != static_cast<bool>(command.buy_resurrection) ||
+            targets.confirm_revival != static_cast<bool>(command.confirm_resurrection);
+    command.buy_resurrection = BUY_REVIVAL;
+    command.confirm_resurrection = targets.confirm_revival;
+
+    if (!send)
+    {
+      return invalid ? LibXR::ErrorCode::ARG_ERR : LibXR::ErrorCode::OK;
+    }
+
+    // Do not stall behind UI traffic or wait for its shared 34 ms rate slot.
+    // The next worker iteration will reconsider the latest host goals instead.
+    if (tx_mutex_.TryLock() != LibXR::ErrorCode::OK)
+    {
+      return LibXR::ErrorCode::BUSY;
+    }
+    const UnlockOnReturn TX_LOCK{tx_mutex_};
+    const auto SLOT = SendSlot(CommandID::REF_CMD_ID_INTER_STUDENT);
+    if (tx_rate_valid_[SLOT] && static_cast<uint32_t>(Now() - tx_last_ms_[SLOT]) <
+                                    SendInterval(CommandID::REF_CMD_ID_INTER_STUDENT))
+    {
+      return LibXR::ErrorCode::BUSY;
+    }
+
+    data_.sentry_dec_data = command;
+    bullet_request_.value = command.remote_buy_bullet_times;
+    hp_request_.value = command.romote_buy_hp_times;
+    bullet_request_.pending = bullet_request_.value > feedback.exchanged_bullet_times;
+    hp_request_.pending = hp_request_.value > feedback.exchanged_blood_times;
+    return SendInteractionLocked(CMDID::REF_STDNT_CMD_ID_SENTRY_CMD, GetRobotID(), 0x8080,
+                                 command);
+  }
+
+  /**
    * @brief 机器人、比赛与发射相关的裁判系统摘要。
    *        Referee summary of robot, game and launcher data.
    */
@@ -1056,8 +1215,6 @@ class Referee
     {
       return LibXR::ErrorCode::BUSY;
     }
-    bullet_request_.attempted |= bullet_request_.pending;
-    hp_request_.attempted |= hp_request_.pending;
     return SendInteraction(CMDID::REF_STDNT_CMD_ID_SENTRY_CMD, GetRobotID(), 0x8080,
                            data_.sentry_dec_data);
   }
@@ -1402,8 +1559,15 @@ class Referee
   LibXR::ErrorCode SendInteraction(CMDID data_cmd_id, uint16_t sender_id,
                                    uint16_t receiver_id, const PayloadType& payload)
   {
-    static_assert(sizeof(PayloadType) <= 112, "Interaction content exceeds 112 bytes");
     LibXR::Mutex::LockGuard lock(tx_mutex_);
+    return SendInteractionLocked(data_cmd_id, sender_id, receiver_id, payload);
+  }
+
+  template <typename PayloadType>
+  LibXR::ErrorCode SendInteractionLocked(CMDID data_cmd_id, uint16_t sender_id,
+                                         uint16_t receiver_id, const PayloadType& payload)
+  {
+    static_assert(sizeof(PayloadType) <= 112, "Interaction content exceeds 112 bytes");
     if (!ValidInteraction(static_cast<uint16_t>(data_cmd_id), sender_id, receiver_id,
                           sizeof(PayloadType)))
     {
@@ -2217,15 +2381,18 @@ class Referee
         {
           return false;
         }
-        if (PREVIOUS >= 4 && data_.game_status.game_progress == 1)
-        {
-          ResetDecisionSessionLocked();
-        }
         if (PREVIOUS >= 4 && data_.game_status.game_progress <= 1)
         {
           // Clear previous-match positions, targets, exchange feedback and radar data.
+          ResetDecisionSessionLocked();
           ResetMatchSummaries();
         }
+        else if ((PREVIOUS == 4) != (data_.game_status.game_progress == 4))
+        {
+          ++sentry_command_epoch_;
+        }
+        game_status_received_ = true;
+        game_status_ms_ = NOW;
         aim.game_status = data_.game_status;
         decision.game_progress = aim.game_status.game_progress;
         decision.stage_remain_time = aim.game_status.stage_remain_time;
@@ -2753,6 +2920,7 @@ class Referee
     LibXR::Topic topic;
     LibXR::Mutex mutex;
     SentryRefereePack snapshot{};
+    bool started = false;
   };
 
   static void PublishDecision(Referee* ref)
@@ -2764,9 +2932,22 @@ class Referee
     auto& output = *ref->decision_output_;
     {
       LibXR::Mutex::LockGuard lock(output.mutex);
+      const auto ID = ref->GetRobotID();
+      const bool EXPECT_SENTRY = ID == 0 || ID == 7 || ID == 107;
+      if (!output.started && EXPECT_SENTRY &&
+          (!ref->game_status_received_ || !ref->sentry_ready_))
+      {
+        return;
+      }
+      if (EXPECT_SENTRY && ref->sentry_referee_pack_.game_progress == 4 &&
+          !ref->sentry_ready_)
+      {
+        return;
+      }
       ref->ExpirePositions(Now());
       ref->sentry_referee_pack_.referee_alive = ref->GetStatus() == Status::RUNNING;
       output.snapshot = ref->sentry_referee_pack_;
+      output.started = true;
     }
     output.topic.Publish(output.snapshot);
   }
@@ -3088,11 +3269,16 @@ class Referee
     return INTERVALS[SendSlot(id)];
   }
 
+  struct UnlockOnReturn
+  {
+    LibXR::Mutex& mutex;
+    ~UnlockOnReturn() { mutex.Unlock(); }
+  };
+
   struct ExchangeRequest
   {
     uint8_t value = 0;
     bool pending = false;
-    bool attempted = false;
     LibXR::ErrorCode Request()
     {
       if (pending)
@@ -3105,21 +3291,15 @@ class Referee
       }
       ++value;
       pending = true;
-      attempted = false;
       return LibXR::ErrorCode::OK;
     }
     void Feedback(uint8_t confirmed)
     {
-      if (pending)
-      {
-        if (attempted && confirmed == value)
-        {
-          pending = false;
-        }
-      }
-      else if (confirmed > value)
+      // An operator purchase can satisfy or overtake a pending autonomous goal.
+      if (confirmed >= value)
       {
         value = confirmed;
+        pending = false;
       }
     }
   };
@@ -3160,6 +3340,7 @@ class Referee
   }
   void ResetDecisionSessionLocked()
   {
+    ++sentry_command_epoch_;
     bullet_request_ = {};
     hp_request_ = {};
     data_.sentry_dec_data = {};
@@ -3172,7 +3353,10 @@ class Referee
   }
   ExchangeRequest bullet_request_{};
   ExchangeRequest hp_request_{};
-  bool sentry_ready_ = false;
+  std::atomic<bool> sentry_ready_{false};
+  std::atomic<uint32_t> sentry_command_epoch_{0};
+  bool game_status_received_ = false;
+  uint32_t game_status_ms_ = 0;
   bool radar_ready_ = false;
   uint32_t sentry_feedback_ms_ = 0;
   uint32_t radar_feedback_ms_ = 0;

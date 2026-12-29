@@ -45,8 +45,12 @@ int main()
   LibXR::Timebase::now = UINT32_MAX - 500;
   const Bytes GAME{0x41, 0x23, 1, 1, 2, 3, 4, 5, 6, 7, 8};
   assert(receive(ref, uart, 0x0001, GAME));
+  LibXR::Timer::tick();
+  assert(!messages.contains("sentry_ref"));
+  // Wait for actual purchase feedback before advertising any decision totals.
+  assert(receive(ref, uart, 0x020D, Bytes(14)));
   const auto& first = snapshot();
-  assert(first.size() == 310 && first[15] == 3 && first[18] == 255 && first[19] == 255);
+  assert(first.size() == 310 && first[15] == 3 && first[18] == 0 && first[19] == 0);
   assert(first[304] == 0 && first[305] == 0);
   for (size_t i = 69; i < 133; i += 4)
   {
@@ -221,6 +225,8 @@ int main()
   assert(receive(alias, uart, 0x0201, status));
   assert(messages.at("robot_game_internal") == messages.at("robot_game_ref"));
   assert(messages.at("robot_game_internal").size() == 117);
+  assert(receive(alias, uart, 0x0001, GAME));
+  assert(receive(alias, uart, 0x020D, Bytes(14)));
   assert(snapshot().size() == 310);
   std::puts("310-byte decision and 117-byte auto-aim payload checks passed");
 }

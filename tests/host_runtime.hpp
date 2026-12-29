@@ -36,6 +36,8 @@ using WriteOperation = ReadOperation;
 struct Mutex
 {
   std::mutex native;
+  ErrorCode TryLock() { return native.try_lock() ? ErrorCode::OK : ErrorCode::BUSY; }
+  void Unlock() { native.unlock(); }
   struct LockGuard
   {
     std::lock_guard<std::mutex> guard;

@@ -11,13 +11,183 @@ static void identify(Referee& ref, LibXR::UART& uart, uint8_t id)
   assert(receive(ref, uart, 0x0201, status));
 }
 
-static void sentry_feedback(Referee& ref, LibXR::UART& uart, uint8_t bullet, uint8_t hp)
+static void sentry_feedback(Referee& ref, LibXR::UART& uart, uint8_t bullet, uint8_t hp,
+                            uint16_t ammo = 0, uint8_t posture = 3)
 {
   Bytes payload(14);
-  const uint32_t VALUE = (static_cast<uint32_t>(bullet) << 11) |
-                         (static_cast<uint32_t>(hp) << 15);
+  const uint32_t VALUE =
+      ammo | (static_cast<uint32_t>(bullet) << 11) | (static_cast<uint32_t>(hp) << 15);
   for (int i = 0; i < 4; ++i) { payload[i] = (VALUE >> (8 * i)) & 0xFF; }
+  const uint8_t BASIC = posture > 3 ? posture - 3 : posture;
+  payload[5] = (BASIC << 4) | (posture > 3 ? 0x80 : 0);
   assert(receive(ref, uart, 0x020D, payload));
+}
+
+static uint32_t sentry_command(const LibXR::UART& uart)
+{
+  assert(uart.tx.size() == 19);
+  assert(uart.tx[5] == 1 && uart.tx[6] == 3 && uart.tx[7] == 0x20 && uart.tx[8] == 1);
+  uint32_t word = 0;
+  for (size_t i = 0; i < 4; ++i)
+  {
+    word |= static_cast<uint32_t>(uart.tx[13 + i]) << (8 * i);
+  }
+  return word;
+}
+
+static uint32_t command_word(uint16_t bullet_num, uint8_t bullet_times, uint8_t hp_times,
+                             uint8_t posture)
+{
+  return (static_cast<uint32_t>(bullet_num) << 2) |
+         (static_cast<uint32_t>(bullet_times) << 13) |
+         (static_cast<uint32_t>(hp_times) << 17) | (static_cast<uint32_t>(posture) << 21);
+}
+
+static void game_progress(Referee& ref, LibXR::UART& uart, uint8_t progress)
+{
+  Bytes game(11);
+  game[0] = (progress << 4) | 1;
+  assert(receive(ref, uart, 0x0001, game));
+}
+
+static void check_absolute_sentry_targets()
+{
+  LibXR::UART uart;
+  const Referee::Param PARAM{1536,
+                             115200,
+                             "chassis_ref",
+                             "launcher_ref",
+                             "robot_game_ref",
+                             "radar_ref",
+                             LibXR::Thread::Priority::MEDIUM};
+  Referee ref(uart, PARAM, "sentry_ref");
+  LibXR::Topic::messages.clear();
+  identify(ref, uart, 107);
+  Referee::SentryTargets targets{};
+  targets.bullet_num = 110;
+  targets.remote_bullet_times = 4;
+  targets.remote_hp_times = 3;
+  targets.posture = Referee::State::ENHANCED_DEFEND;
+  assert(ref.SubmitSentryTargets(targets, ref.GetSentryCommandEpoch()) == Error::BUSY);
+  const uint32_t BEFORE_MATCH = ref.GetSentryCommandEpoch();
+  game_progress(ref, uart, 4);
+  const uint32_t EPOCH = ref.GetSentryCommandEpoch();
+  assert(EPOCH != BEFORE_MATCH);
+  LibXR::Timer::tick();
+  assert(!LibXR::Topic::messages.contains("sentry_ref"));
+  assert(ref.SubmitSentryTargets(targets, EPOCH) == Error::BUSY);
+  sentry_feedback(ref, uart, 3, 2, 100);
+  LibXR::Timer::tick();
+  const auto& initial = LibXR::Topic::messages.at("sentry_ref");
+  assert(initial.size() == 310 && initial[9] == 100 && initial[11] == 3 &&
+         initial[13] == 2);
+  assert(ref.SubmitSentryTargets(targets, BEFORE_MATCH) == Error::BUSY);
+
+  // A contended TX path must not reserve a new target that never reached UART.
+  std::atomic<bool> tx_held{false};
+  std::atomic<bool> release_tx{false};
+  std::thread busy_tx(
+      [&]()
+      {
+        std::lock_guard<std::mutex> lock(ref.tx_mutex_.native);
+        tx_held.store(true);
+        while (!release_tx.load())
+        {
+          std::this_thread::yield();
+        }
+      });
+  while (!tx_held.load())
+  {
+    std::this_thread::yield();
+  }
+  assert(ref.SubmitSentryTargets(targets, EPOCH) == Error::BUSY);
+  assert(ref.GetDecisionProgress().remote_bullet_count == 3);
+  assert(ref.data_.sentry_dec_data.buy_bullet_num == 100 && uart.write_calls == 0);
+  release_tx.store(true);
+  busy_tx.join();
+
+  // Ambiguous UART timeout must keep the exact same cumulative wire counters.
+  uart.next_write_result = Error::TIMEOUT;
+  assert(ref.SubmitSentryTargets(targets, EPOCH) == Error::TIMEOUT);
+  const auto FIRST = command_word(110, 4, 3, 5);
+  assert(sentry_command(uart) == FIRST && uart.write_calls == 1);
+  assert(ref.SubmitSentryTargets(targets, EPOCH) == Error::BUSY);
+  assert(uart.write_calls == 1);
+  for (int i = 0; i < 8; ++i)
+  {
+    LibXR::Timebase::now += 40;
+    assert(ref.SubmitSentryTargets(targets, EPOCH) == Error::OK);
+    assert(sentry_command(uart) == FIRST);
+  }
+  LibXR::Timer::tick();
+  const auto& pending = LibXR::Topic::messages.at("sentry_ref");
+  assert(pending[9] == 100 && pending[11] == 3 && pending[13] == 2);
+
+  // Operator purchase may overtake the pending command; real feedback wins.
+  sentry_feedback(ref, uart, 5, 3, 120, 5);
+  assert(!ref.GetDecisionProgress().remote_bullet_pending);
+  assert(ref.GetDecisionProgress().remote_bullet_count == 5);
+  LibXR::Timebase::now += 40;
+  const auto WRITES = uart.write_calls;
+  assert(ref.SubmitSentryTargets(targets, EPOCH) == Error::OK);
+  assert(uart.write_calls == WRITES);
+  LibXR::Timer::tick();
+  assert(LibXR::Topic::messages.at("sentry_ref")[11] == 5);
+
+  // Illegal width/step/delta cannot be narrowed into a different purchase.
+  targets = {};
+  targets.bullet_num = 2048;
+  targets.remote_bullet_times = 301;
+  targets.remote_hp_times = 514;
+  assert(ref.SubmitSentryTargets(targets, EPOCH) == Error::ARG_ERR);
+  targets.bullet_num = 123;
+  targets.remote_bullet_times = 7;
+  targets.remote_hp_times = 5;
+  assert(ref.SubmitSentryTargets(targets, EPOCH) == Error::ARG_ERR);
+  assert(uart.write_calls == WRITES);
+
+  // An independent valid field can proceed alongside an invalid field.
+  targets.remote_hp_times = 4;
+  assert(ref.SubmitSentryTargets(targets, EPOCH) == Error::OK);
+  assert(sentry_command(uart) == command_word(120, 5, 4, 5));
+
+  // Withdraw the in-flight target. Stop purchase-only retransmission and retain
+  // its possibly-sent wire value when another necessary command is sent.
+  LibXR::Timebase::now += 40;
+  const auto BEFORE_WITHDRAW = uart.write_calls;
+  targets = {};
+  targets.remote_hp_times = 3;
+  assert(ref.SubmitSentryTargets(targets, EPOCH) == Error::OK);
+  assert(uart.write_calls == BEFORE_WITHDRAW);
+  targets.posture = Referee::State::DEFEND;
+  assert(ref.SubmitSentryTargets(targets, EPOCH) == Error::OK);
+  assert(sentry_command(uart) == command_word(120, 5, 4, 2));
+  sentry_feedback(ref, uart, 5, 4, 120, 2);
+  LibXR::Timer::tick();
+  assert(LibXR::Topic::messages.at("sentry_ref")[13] == 4);
+
+  // End of match invalidates cached targets. Phase 4 again requires fresh feedback.
+  game_progress(ref, uart, 0);
+  game_progress(ref, uart, 4);
+  const auto NEXT_EPOCH = ref.GetSentryCommandEpoch();
+  assert(NEXT_EPOCH != EPOCH);
+  targets = {};
+  targets.remote_bullet_times = 1;
+  assert(ref.SubmitSentryTargets(targets, NEXT_EPOCH) == Error::BUSY);
+  sentry_feedback(ref, uart, 0, 0);
+  assert(ref.SubmitSentryTargets(targets, EPOCH) == Error::BUSY);
+  LibXR::Timebase::now += 40;
+  assert(ref.SubmitSentryTargets(targets, NEXT_EPOCH) == Error::OK);
+  assert(sentry_command(uart) == command_word(0, 1, 0, 3));
+
+  // Fresh feedback alone cannot keep an old match-state frame valid forever.
+  LibXR::Timebase::now += 3000;
+  sentry_feedback(ref, uart, 1, 0);
+  targets.remote_bullet_times = 2;
+  assert(ref.SubmitSentryTargets(targets, NEXT_EPOCH) == Error::BUSY);
+  game_progress(ref, uart, 4);
+  assert(ref.SubmitSentryTargets(targets, NEXT_EPOCH) == Error::OK);
+  assert(sentry_command(uart) == command_word(0, 2, 0, 3));
 }
 
 static void check_sentry_requests()
@@ -243,6 +413,7 @@ static void check_text_and_online_state()
 int main()
 {
   check_sentry_requests();
+  check_absolute_sentry_targets();
   check_radar_requests();
   check_addresses_and_maps();
   check_text_and_online_state();
