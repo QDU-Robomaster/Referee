@@ -11,6 +11,7 @@ depends:
 === END MANIFEST === */
 // clang-format on
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -19,11 +20,12 @@ depends:
 #include "RefereeTypes.hpp"
 #include "crc.hpp"
 #include "libxr_def.hpp"
+#include "libxr_mem.hpp"
 #include "libxr_time.hpp"
 #include "libxr_type.hpp"
+#include "make_sync.hpp"
 #include "message.hpp"
 #include "mutex.hpp"
-#include "semaphore.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
 #include "timer.hpp"
@@ -1156,10 +1158,8 @@ class Referee
                                 .referee_radar_tp_name = "radar_ref",
                                 .thread_priority_uart = LibXR::Thread::Priority::MEDIUM})
       : uart_(std::addressof(uart)),
-        sem_(0),
-        op_(sem_, 5000),
-        sem_tx_(),
-        tx_op_(sem_tx_, 5000),
+        sync_read_(LibXR::MakeSync(uart_->Read, std::chrono::milliseconds{5000})),
+        sync_write_(LibXR::MakeSync(uart_->Write, std::chrono::milliseconds{5000})),
         cmd_(cmd),
         chassispack_topic_(LibXR::Topic::CreateTopic<ChassisPack>(
             param.referee_chassis_tp_name, nullptr, true)),
@@ -1263,7 +1263,7 @@ class Referee
     tx_buf_[offset++] = static_cast<uint8_t>(CRC16 & 0xFF);
     tx_buf_[offset++] = static_cast<uint8_t>((CRC16 >> 8) & 0xFF);
 
-    return uart_->Write({tx_buf_, offset}, tx_op_);
+    return sync_write_({tx_buf_, offset});
   }
 
   /**
@@ -1964,16 +1964,19 @@ class Referee
   {
     while (1)
     {
-      if (this->uart_->Read({&this->byte_, 1}, this->op_) == LibXR::ErrorCode::OK)
+      if (this->sync_read_({&this->byte_, 1}) == LibXR::ErrorCode::OK)
       {
         if (this->byte_ != 0xA5)
         {
           continue;
         }
         this->pack_.header_.sof = this->byte_;
-        this->uart_->Read(
-            {reinterpret_cast<uint8_t*>(&this->pack_.header_) + 1, sizeof(Header) - 1},
-            this->op_);
+        if (this->sync_read_({reinterpret_cast<uint8_t*>(&this->pack_.header_) + 1,
+                              sizeof(Header) - 1}) != LibXR::ErrorCode::OK)
+        {
+          this->data_.status = Status::OFFLINE;
+          continue;
+        }
 
         if (LibXR::CRC8::Verify(reinterpret_cast<uint8_t*>(&this->pack_.header_),
                                 sizeof(Header)))
@@ -2010,7 +2013,7 @@ class Referee
       return false;
     }
 
-    if (this->uart_->Read({this->pack_.buf_, BYTES_AFTER_HEADER}, this->op_) !=
+    if (this->sync_read_({this->pack_.buf_, BYTES_AFTER_HEADER}) !=
         LibXR::ErrorCode::OK)
     {
       return false;
@@ -2571,10 +2574,8 @@ class Referee
 
   /* 数据读取 */
   LibXR::UART* uart_;
-  LibXR::Semaphore sem_;
-  LibXR::ReadOperation op_;
-  LibXR::Semaphore sem_tx_;
-  LibXR::WriteOperation tx_op_;
+  LibXR::SyncTimed<&LibXR::UART::Read> sync_read_;
+  LibXR::SyncTimed<&LibXR::UART::Write> sync_write_;
   LibXR::Mutex tx_mutex_;
   LibXR::Mutex tx_data_mutex_;
   CMD* cmd_;
